@@ -1,7 +1,8 @@
 # cron / update scheduler
 
 Generates a small `update.sh` that runs OS-package updates and schedules it
-via cron. Optionally pings Telegram when it's done.
+via cron. Shows a desktop notification when it is done and, if the machine
+was enrolled with a licence key, reports the run (see below).
 
 Originally lived at <https://github.com/v-i-n-a-y/crontab-updater>.
 
@@ -16,20 +17,22 @@ rendered into `~/.local/bin/update.sh` and a monthly cron entry is added
 (`0 2 1 * * <HOME>/.local/bin/update.sh` — stored as an absolute path, since
 cron does not expand `~`). Output goes to `~/update.log`.
 
-## Telegram notifications (optional)
+## Reporting (optional)
 
-`install.sh` writes a skeleton at `~/.config/crontab-updater/env`. Fill it in:
+`install.sh` asks for a licence key. Leave it empty and the updater sends
+nothing. With a key, each update run is reported step by step, with the
+command output, to the licence server of the person who issued the key. The
+main `README.md` lists exactly what is sent and how to stop it.
+
+The key is never written into `update.sh` or the crontab. Enrolment stores a
+machine key and an installation id in `~/.config/vw-setup` (mode 0600); the
+licence key itself is not kept.
+
+To enrol later, or on a machine where the updater is already installed:
 
 ```sh
-BOT_TOKEN=...
-CHAT_ID=...
+../report/install.sh
 ```
-
-`update.sh` sources this file at runtime, so the token never lands in the
-generated script. Distribute the env file to each box however you like
-(GitHub Secrets → Actions → scp, ansible, manual edit, etc.).
-
-If `BOT_TOKEN` or `CHAT_ID` are unset the Telegram block is skipped.
 
 ## sudo and cron
 
@@ -40,5 +43,5 @@ password prompt — set that up via `/etc/sudoers.d/`.
 
 - `install.sh` — runs the generator, installs to `~/.local/bin`, schedules cron.
 - `generate.py` — renders `update.sh` from the template + commands.json.
-- `update.sh.tmpl` — the script template (`__COMMANDS__` is the substitution point).
+- `update.sh.tmpl` — the script template (`__COMMANDS__` and `__STEPS__` are the substitution points).
 - `commands.json` — candidate update commands per OS.

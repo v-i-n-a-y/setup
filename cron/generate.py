@@ -19,6 +19,7 @@ TEMPLATE = ROOT / "update.sh.tmpl"
 COMMANDS = ROOT / "commands.json"
 OUTPUT = ROOT / "update.sh"
 PLACEHOLDER = "__COMMANDS__"
+STEPS_PLACEHOLDER = "__STEPS__"
 
 
 def main() -> int:
@@ -35,6 +36,7 @@ def main() -> int:
 
     print(f"{system.capitalize()} detected. Pick commands to include:")
     selected: list[str] = []
+    names: list[str] = []
     for entry in available:
         choice = (
             input(f"  include '{entry['description']}: {entry['command']}'? (y/N) ")
@@ -43,13 +45,19 @@ def main() -> int:
         )
         if choice == "y":
             selected.append(entry["command"])
+            # Step name shown to whoever watches the run; the server caps it at 100.
+            names.append(entry["description"][:100])
 
     if not selected:
         print("No commands selected; aborting.", file=sys.stderr)
         return 1
 
     rendered = "\n".join(f"run {shlex.quote(cmd)}" for cmd in selected)
-    OUTPUT.write_text(TEMPLATE.read_text().replace(PLACEHOLDER, rendered))
+    steps = " ".join(shlex.quote(name) for name in names)
+    template = TEMPLATE.read_text()
+    OUTPUT.write_text(
+        template.replace(STEPS_PLACEHOLDER, steps).replace(PLACEHOLDER, rendered)
+    )
     OUTPUT.chmod(0o755)
     print(f"Wrote {OUTPUT}")
     return 0

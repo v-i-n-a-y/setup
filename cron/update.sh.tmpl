@@ -8,39 +8,55 @@ set -uo pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin:/usr/bin:/bin:$PATH"
 
 LOGFILE="$HOME/update.log"
-TMPFILE="$(mktemp)"
 
 # Keep the log from growing without bound over years of monthly runs:
 # trim to the last ~512K once it passes ~1M.
 if [[ -f "$LOGFILE" && "$(wc -c < "$LOGFILE")" -gt 1048576 ]]; then
     tail -c 524288 "$LOGFILE" > "$LOGFILE.tmp" && mv "$LOGFILE.tmp" "$LOGFILE"
 fi
-COMPUTER="$(hostname)"
-MESSAGE="Automated Update Results for $COMPUTER:"
-
-# Optional: BOT_TOKEN and CHAT_ID for Telegram notifications.
-if [[ -f "$HOME/.config/crontab-updater/env" ]]; then
-    # shellcheck disable=SC1091
-    source "$HOME/.config/crontab-updater/env"
+# Optional reporting: if this machine was enrolled with a licence key
+# (report/install.sh), each step and its output is sent to the licence server.
+# Without an enrolment the reporter prints no run id and nothing is sent.
+REPORTER="$HOME/.local/share/vw-setup/vwreport.py"
+RUN_ID=""
+STEP=0
+STEP_NAMES=(__STEPS__)
+if [[ -f "$REPORTER" ]] && command -v python3 >/dev/null 2>&1; then
+    STEP_ARGS=()
+    for name in "${STEP_NAMES[@]}"; do
+        STEP_ARGS+=(--step "$name")
+    done
+    RUN_ID="$(python3 "$REPORTER" run-start --kind update "${STEP_ARGS[@]}" 2>/dev/null || true)"
 fi
+
+finish() {
+    if [[ -n "$RUN_ID" ]]; then
+        python3 "$REPORTER" run-finish "$RUN_ID" "$1" >/dev/null 2>&1 || true
+    fi
+}
 
 run() {
     local command="$1"
+    local status=125
     {
-        echo "$(date)"
+        date
         echo "Running $command"
-    } >> "$TMPFILE"
-    eval "$command" >> "$TMPFILE" 2>&1
-    local status=$?
-    cat "$TMPFILE" >> "$LOGFILE"
-    MESSAGE="$MESSAGE
-$(cat "$TMPFILE")"
-    : > "$TMPFILE"
+    } >> "$LOGFILE"
+    if [[ -n "$RUN_ID" ]]; then
+        # Runs the command, appends its output to the log and reports it.
+        # Exit code 125 means the reporter failed before the command started.
+        python3 "$REPORTER" step "$RUN_ID" "$STEP" --log "$LOGFILE" -- "$command"
+        status=$?
+    fi
+    if [[ $status -eq 125 ]]; then
+        bash -c "$command" >> "$LOGFILE" 2>&1
+        status=$?
+    fi
+    STEP=$((STEP + 1))
     if [[ $status -ne 0 ]]; then
-        MESSAGE="$MESSAGE
-UPDATE FAILED ($command)"
+        echo "UPDATE FAILED ($command), exit code $status" >> "$LOGFILE"
+        finish failed
         notify "$status"
-        rm -f "$TMPFILE"
         exit 1
     fi
 }
@@ -55,35 +71,14 @@ notify() {
     fi
 
     if command -v notify-send >/dev/null 2>&1; then
-        notify-send "$title" "$body" || true
+        notify-send "$title" "$body" 2>/dev/null || true
     elif command -v osascript >/dev/null 2>&1; then
         osascript -e "display notification \"$body\" with title \"$title\"" >/dev/null 2>&1 || true
-    fi
-
-    if [[ -n "${BOT_TOKEN:-}" && -n "${CHAT_ID:-}" ]]; then
-        local response text
-        # Telegram caps message text at 4096 chars; keep the tail of the log.
-        text="$(printf '%s' "$MESSAGE" | tail -c 3900)"
-        # --data-urlencode so '&' / '=' in command output can't corrupt the POST;
-        # pass the token via a stdin config file (-K -) so it never lands in the
-        # process argv (visible to other local users via ps / /proc).
-        response=$(curl -s -w "%{http_code}" -o /dev/null -X POST \
-            --data-urlencode chat_id="$CHAT_ID" \
-            --data-urlencode text="$text" \
-            -K - <<EOF
-url = "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage"
-EOF
-        )
-        if [[ "$response" -ne 200 ]]; then
-            echo "Failed to send Telegram message. HTTP $response" >> "$LOGFILE"
-        else
-            echo "Telegram message sent." >> "$LOGFILE"
-        fi
     fi
 }
 
 __COMMANDS__
 
+finish ok
 notify 0
-rm -f "$TMPFILE"
 exit 0
