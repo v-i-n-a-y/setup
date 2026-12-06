@@ -86,7 +86,10 @@ cron/                             # opt-in monthly OS-update cron job
   generate.py                     # render update.sh from template + commands.json
   update.sh.tmpl                  # script template
   commands.json                   # per-OS list of update commands
-  README.md                       # setup details, Telegram secrets, etc.
+  README.md                       # setup details
+report/                           # opt-in reporting of setup and update runs
+  install.sh                      # install the reporter, enrol with a licence key
+  vwreport.py                     # the reporter (Python standard library only)
 ```
 
 ## Editing dotfiles
@@ -119,10 +122,45 @@ pre-commit run --all-files
 
 `cron/install.sh` interactively builds an `update.sh` from a list of
 candidate update commands (per OS, defined in `cron/commands.json`),
-installs it to `~/.local/bin`, and adds a monthly cron entry. Optional
-Telegram notifications are read from `~/.config/crontab-updater/env` at
-runtime — the bot token never lands in the generated script. See
+installs it to `~/.local/bin`, and adds a monthly cron entry. See
 `cron/README.md` for details.
+
+## Reporting runs (optional)
+
+`setup.sh` and the monthly updater work without any account or key, and then
+send nothing anywhere.
+
+If you give a licence key, the machine reports its setup and update runs to
+the licence server of the person who issued the key, so they can see that
+updates ran and help when one fails. `setup.sh` and `cron/install.sh` ask for
+the key (leave it empty to skip), or take it from the environment:
+
+```sh
+VW_LICENCE_KEY=... VW_MACHINE_LABEL="kitchen laptop" ./setup.sh
+```
+
+What is sent, and nothing else:
+
+- the name of each step, whether it succeeded, its exit code and timing;
+- the output of the update commands (up to 1 MiB per run); `setup.sh` sends
+  no command output;
+- operating system and version, CPU architecture, number of pending updates,
+  whether a restart is needed, free and total disk space;
+- the machine name you typed, if any. The hostname is only used when you
+  accept it as the suggested name.
+
+The reporter only sends. The server cannot run commands on the machine or
+change what the updater does. Requests are signed with a key that is created
+on the machine and never leaves it. If the server cannot be reached, the run
+is kept in `~/.local/state/vw-setup` and sent the next time.
+
+```sh
+python3 ~/.local/share/vw-setup/vwreport.py status   # enrolled or not
+python3 ~/.local/share/vw-setup/vwreport.py forget   # stop reporting
+```
+
+The issuer can also disable a key; the machine then stops sending and the
+updates carry on as before.
 
 ## License
 

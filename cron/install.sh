@@ -16,15 +16,9 @@ mv "$SCRIPT_DIR/update.sh" "$INSTALL_DIR/update.sh"  # generate.py already chmod
 
 touch "$HOME/update.log"
 
-if [[ ! -f "$CONFIG_DIR/env" ]]; then
-    cat > "$CONFIG_DIR/env" <<'EOF'
-# Sourced by update.sh. Set these to enable Telegram notifications.
-# BOT_TOKEN=your-bot-token
-# CHAT_ID=your-chat-id
-EOF
-    chmod 600 "$CONFIG_DIR/env"
-    echo "Wrote skeleton $CONFIG_DIR/env — populate BOT_TOKEN and CHAT_ID there."
-fi
+# Optional: install the run reporter and enrol with a licence key. Without a
+# key the updater still runs; it just reports to nobody.
+"$SCRIPT_DIR/../report/install.sh" || echo "Reporter not installed; updates still run."
 
 EXISTING="$(crontab -l 2>/dev/null || true)"
 

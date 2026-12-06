@@ -213,20 +213,90 @@ copy_dotfiles() {
     echo "Dotfiles copied to \$HOME."
 }
 
+# ---- optional reporting ----
+# With a licence key (VW_LICENCE_KEY, or typed when asked) this run and the
+# monthly updates are reported to the licence server. Without one, nothing is
+# sent and everything below works the same.
+REPORTER="$HOME/.local/share/vw-setup/vwreport.py"
+RUN_ID=""
+CURRENT_STEP=""
+STEP_NAMES=()
+
+report() {
+    [[ -n "$RUN_ID" ]] || return 0
+    python3 "$REPORTER" "$@" >/dev/null 2>&1 || true
+}
+
+report_begin() {
+    "$SCRIPT_DIR/report/install.sh" || true
+    [[ -f "$REPORTER" ]] || return 0
+    local args=() name
+    for name in "${STEP_NAMES[@]}"; do
+        args+=(--step "$name")
+    done
+    RUN_ID="$(python3 "$REPORTER" run-start --kind setup "${args[@]}" 2>/dev/null || true)"
+}
+
+# step N: the previous step succeeded, step N (index into STEP_NAMES) begins.
+# A step that is skipped is simply never started and stays "pending".
+step() {
+    [[ -n "$CURRENT_STEP" ]] && report step-finish "$RUN_ID" "$CURRENT_STEP" 0
+    CURRENT_STEP="$1"
+    report step-start "$RUN_ID" "$1"
+}
+
+report_end() {
+    local status=$?
+    [[ -n "$RUN_ID" ]] || return 0
+    [[ -n "$CURRENT_STEP" ]] && report step-finish "$RUN_ID" "$CURRENT_STEP" "$status"
+    if [[ $status -eq 0 ]]; then
+        report run-finish "$RUN_ID" ok
+    else
+        report run-finish "$RUN_ID" failed
+    fi
+}
+trap report_end EXIT
+
 prompt_install_mode
 
 if is_macos; then
     echo "Detected macOS"
+    STEP_NAMES=("Install Homebrew" "Install Homebrew packages" "Install Rust" "Copy dotfiles")
+    # The reporter needs python3, which on a fresh Mac only exists once the
+    # Homebrew installer has put the command line tools in place.
     install_homebrew
+    report_begin
+    step 0
+    step 1
     install_brew_bundle
-    should_install "Rust (rustup)" && install_rust
+    if should_install "Rust (rustup)"; then
+        step 2
+        install_rust
+    fi
+    step 3
 elif is_linux; then
     echo "Detected Linux"
+    STEP_NAMES=("Install apt packages" "Install Neovim" "Install uv" "Install GitHub CLI" "Install Rust" "Copy dotfiles")
+    report_begin
+    step 0
     install_apt_packages
-    should_install "Neovim (from GitHub release)" && install_neovim_linux
-    should_install "uv" && install_uv_linux
-    should_install "gh (GitHub CLI)" && install_gh_linux
-    should_install "Rust (rustup)" && install_rust
+    if should_install "Neovim (from GitHub release)"; then
+        step 1
+        install_neovim_linux
+    fi
+    if should_install "uv"; then
+        step 2
+        install_uv_linux
+    fi
+    if should_install "gh (GitHub CLI)"; then
+        step 3
+        install_gh_linux
+    fi
+    if should_install "Rust (rustup)"; then
+        step 4
+        install_rust
+    fi
+    step 5
 else
     echo "Unsupported OS."
     exit 1
