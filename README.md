@@ -10,10 +10,14 @@ wires up pre-commit hooks if the repo is a git checkout.
 ## Quick start
 
 ```sh
-git clone https://github.com/v-i-n-a-y/setup.git ~/setup
-cd ~/setup
-./setup.sh
+bash <(curl -fsSL https://raw.githubusercontent.com/v-i-n-a-y/setup/main/install.sh)
 ```
+
+That one command does everything: it installs git if needed, clones this repo
+to `~/setup` (or updates it), and runs `setup.sh`, which installs the tools,
+copies the dotfiles and then offers the extras (fish as login shell, an SSH
+key, monthly OS updates, a wallpaper). From an existing checkout, `./setup.sh`
+does the same.
 
 At the start, `setup.sh` asks whether to install every dependency
 automatically or confirm each one individually — pick "ask" to skip tools
@@ -29,13 +33,14 @@ Dotfile copying is idempotent too — pre-existing files that differ from the
 repo's copy are moved aside to `<path>.pre-setup.<timestamp>` before being
 overwritten, so nothing on disk is destroyed silently.
 
-After `setup.sh`, three optional follow-ups:
+The extras run at the end of `setup.sh`. In "install everything" mode they
+all run; in "ask" mode each is offered. They can also be run on their own:
 
 ```sh
 chsh -s "$(command -v fish)"      # make fish the login shell
 ./scripts/ssh-bootstrap.sh        # generate an ed25519 key, copy it to clipboard
-./scripts/wallpapers.sh           # clone the wallpapers repo, pick + set one
 ./cron/install.sh                 # schedule monthly OS-package updates
+./scripts/wallpapers.sh           # clone the wallpapers repo, pick + set one
 ```
 
 ## What gets installed
@@ -70,6 +75,7 @@ official sources on Linux).
 ## Layout
 
 ```
+install.sh                        # one-command install: clone + setup.sh
 setup.sh                          # entry point
 Brewfile                          # macOS package list
 .pre-commit-config.yaml           # hooks (formatting, linting, secrets)

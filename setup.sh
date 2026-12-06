@@ -221,6 +221,7 @@ REPORTER="$HOME/.local/share/vw-setup/vwreport.py"
 RUN_ID=""
 CURRENT_STEP=""
 STEP_NAMES=()
+EXTRAS_STEP=""
 
 report() {
     [[ -n "$RUN_ID" ]] || return 0
@@ -261,7 +262,7 @@ prompt_install_mode
 
 if is_macos; then
     echo "Detected macOS"
-    STEP_NAMES=("Install Homebrew" "Install Homebrew packages" "Install Rust" "Copy dotfiles")
+    STEP_NAMES=("Install Homebrew" "Install Homebrew packages" "Install Rust" "Copy dotfiles" "Extras")
     # The reporter needs python3, which on a fresh Mac only exists once the
     # Homebrew installer has put the command line tools in place.
     install_homebrew
@@ -274,9 +275,10 @@ if is_macos; then
         install_rust
     fi
     step 3
+    EXTRAS_STEP=4
 elif is_linux; then
     echo "Detected Linux"
-    STEP_NAMES=("Install apt packages" "Install Neovim" "Install uv" "Install GitHub CLI" "Install Rust" "Copy dotfiles")
+    STEP_NAMES=("Install apt packages" "Install Neovim" "Install uv" "Install GitHub CLI" "Install Rust" "Copy dotfiles" "Extras")
     report_begin
     step 0
     install_apt_packages
@@ -297,6 +299,7 @@ elif is_linux; then
         install_rust
     fi
     step 5
+    EXTRAS_STEP=6
 else
     echo "Unsupported OS."
     exit 1
@@ -313,9 +316,43 @@ if [[ -d "$SCRIPT_DIR/.git" ]] \
     (cd "$SCRIPT_DIR" && pre-commit install)
 fi
 
-echo
-echo "Done."
-echo "  - Make fish login shell: chsh -s \"\$(command -v fish)\""
-echo "  - Bootstrap SSH key:     $SCRIPT_DIR/scripts/ssh-bootstrap.sh"
-echo "  - Set desktop wallpaper: $SCRIPT_DIR/scripts/wallpapers.sh"
-echo "  - Schedule OS updates:   $SCRIPT_DIR/cron/install.sh"
+# ---- extras ----
+# The rest of the machine setup, so one run does everything. Each extra asks
+# its own questions, so they only run with a terminal; a failing extra does
+# not fail the setup.
+extra() {
+    local name="$1"
+    shift
+    if ! should_install "$name"; then
+        echo "Skipping $name"
+        return 0
+    fi
+    "$@" || echo "Warning: $name did not finish; run it again later with: $*"
+}
+
+fish_is_login_shell() {
+    local current
+    if is_macos; then
+        current="$(dscl . -read "/Users/$USER" UserShell 2>/dev/null | awk '{print $2}')"
+    else
+        current="$(getent passwd "$USER" | cut -d: -f7)"
+    fi
+    [[ "$current" == "$(command -v fish)" ]]
+}
+
+step "$EXTRAS_STEP"
+if [[ -t 0 ]]; then
+    fish_is_login_shell || extra "fish as the login shell" chsh -s "$(command -v fish)"
+    extra "an SSH key" "$SCRIPT_DIR/scripts/ssh-bootstrap.sh"
+    extra "monthly OS updates" "$SCRIPT_DIR/cron/install.sh"
+    extra "a desktop wallpaper" "$SCRIPT_DIR/scripts/wallpapers.sh"
+    echo
+    echo "Done."
+else
+    echo
+    echo "Done. No terminal, so these were left for you to run:"
+    echo "  - Make fish login shell: chsh -s \"\$(command -v fish)\""
+    echo "  - Bootstrap SSH key:     $SCRIPT_DIR/scripts/ssh-bootstrap.sh"
+    echo "  - Schedule OS updates:   $SCRIPT_DIR/cron/install.sh"
+    echo "  - Set desktop wallpaper: $SCRIPT_DIR/scripts/wallpapers.sh"
+fi
