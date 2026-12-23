@@ -29,14 +29,6 @@
     {
       "command": "brew upgrade",
       "description": "Upgrade Homebrew packages"
-    },
-    {
-      "command": "sudo softwareupdate -ia",
-      "description": "Update macOS (needs passwordless sudo for /usr/sbin/softwareupdate)"
-    },
-    {
-      "command": "mas upgrade",
-      "description": "Upgrade all Mac App Store applications"
     }
   ]
 }

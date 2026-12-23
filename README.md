@@ -87,7 +87,7 @@ dotfiles/                         # dotfile groups — one dir per logical group
 scripts/
   ssh-bootstrap.sh                # ed25519 keygen + clipboard + GitHub URL
   wallpapers.sh                   # clone wallpapers repo, pick + set background
-cron/                             # opt-in monthly OS-update cron job
+cron/                             # opt-in monthly package updates
   install.sh                      # generate update.sh, schedule it
   generate.py                     # render update.sh from template + commands.json
   update.sh.tmpl                  # script template
@@ -124,12 +124,13 @@ pre-commit install
 pre-commit run --all-files
 ```
 
-## Cron-scheduled OS updates (optional)
+## Monthly updates (optional)
 
 `cron/install.sh` interactively builds an `update.sh` from a list of
 candidate update commands (per OS, defined in `cron/commands.json`),
-installs it to `~/.local/bin`, and adds a monthly cron entry. See
-`cron/README.md` for details.
+installs it to `~/.local/bin`, and schedules it monthly: with launchd on
+macOS, with cron on Linux. macOS and App Store updates are left to Apple's
+automatic updates. See `cron/README.md` for details.
 
 ## Reporting runs (optional)
 
