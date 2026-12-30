@@ -96,6 +96,10 @@ cron/                             # opt-in monthly package updates
 report/                           # opt-in reporting of setup and update runs
   install.sh                      # install the reporter, enrol with a licence key
   vwreport.py                     # the reporter (Python standard library only)
+update/                           # the monthly updater keeping itself current
+  vwupdate.py                     # installs signed releases (needs a licence key)
+  release.py                      # signs a release (owner only)
+tests/test_auto_update.py         # python3 tests/test_auto_update.py
 ```
 
 ## Editing dotfiles
@@ -132,6 +136,44 @@ installs it to `~/.local/bin`, and schedules it monthly: with launchd on
 macOS, with cron on Linux. macOS and App Store updates are left to Apple's
 automatic updates. See `cron/README.md` for details.
 
+## Automatic updates of the updater (needs a licence key)
+
+On a machine enrolled with a licence key, the monthly updater also keeps
+itself current: after its own steps it installs the newest signed release of
+this repository's updater and reporter. The steps you chose are kept. It does
+not change the dotfiles, the installed packages or the schedule.
+
+It happens only when all of these hold, and otherwise nothing changes and the
+monthly package updates carry on:
+
+- a release public key is built into the installed copy (none is yet, so this
+  is currently off everywhere);
+- the licence server, asked at that moment with a signed request, says the
+  licence is active;
+- the release is signed with the matching private key, which is kept off both
+  GitHub and the server, and is newer than the installed version.
+
+A new release runs a self-check before and after it is installed, and the
+previous one is kept and restored if it fails.
+
+```sh
+python3 ~/.local/share/vw-setup/vwupdate.py status   # version, on or off, last check
+python3 ~/.local/share/vw-setup/vwupdate.py off      # stop updating the updater
+python3 ~/.local/share/vw-setup/vwupdate.py on
+python3 ~/.local/share/vw-setup/vwupdate.py run      # check now
+```
+
+`vwreport.py forget` (below) removes the enrolment, which stops these updates
+too. If you edit `update.sh` by hand it is left as it is and no longer updated.
+
+A machine set up before this feature needs one manual step, which keeps the
+steps already chosen, asks nothing and leaves the schedule alone:
+
+```sh
+git clone https://github.com/v-i-n-a-y/setup /tmp/vw-setup
+python3 /tmp/vw-setup/update/vwupdate.py install
+```
+
 ## Reporting runs (optional)
 
 `setup.sh` and the monthly updater work without any account or key, and then
@@ -139,7 +181,8 @@ send nothing anywhere.
 
 If you give a licence key, the machine reports its setup and update runs to
 the licence server of the person who issued the key, so they can see that
-updates ran and help when one fails. `setup.sh` and `cron/install.sh` ask for
+updates ran and help when one fails, and the updater can update itself (see
+above). `setup.sh` and `cron/install.sh` ask for
 the key (leave it empty to skip), or take it from the environment:
 
 ```sh
@@ -154,10 +197,14 @@ What is sent, and nothing else:
 - operating system and version, CPU architecture, number of pending updates,
   whether a restart is needed, free and total disk space;
 - the machine name you typed, if any. The hostname is only used when you
-  accept it as the suggested name.
+  accept it as the suggested name;
+- for automatic updates, a monthly licence check giving the installed version,
+  operating system and architecture.
 
-The reporter only sends. The server cannot run commands on the machine or
-change what the updater does. Requests are signed with a key that is created
+The reporter only sends. The licence server cannot run commands on the machine
+or change what the updater does: its only say in automatic updates is whether
+the licence is active. New code arrives only as a release signed by the author
+(see above), and such a release can change what the updater does. Requests are signed with a key that is created
 on the machine and never leaves it. If the server cannot be reached, the run
 is kept in `~/.local/state/vw-setup` and sent the next time.
 
@@ -166,8 +213,8 @@ python3 ~/.local/share/vw-setup/vwreport.py status   # enrolled or not
 python3 ~/.local/share/vw-setup/vwreport.py forget   # stop reporting
 ```
 
-The issuer can also disable a key; the machine then stops sending and the
-updates carry on as before.
+The issuer can also disable a key; the machine then stops sending, the updater
+stops updating itself and the package updates carry on as before.
 
 ## License
 

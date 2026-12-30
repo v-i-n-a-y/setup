@@ -54,6 +54,37 @@ To enrol later, or on a machine where the updater is already installed:
 ../report/install.sh
 ```
 
+## Self-update
+
+`install.sh` installs through `../update/vwupdate.py` (Python 3.8 or newer;
+with an older Python `update.sh` is a plain file that never changes itself).
+The main `README.md` says when an update happens and how to stop it.
+
+```
+~/.local/share/vw-setup/releases/<version>-<id>/   one complete installed set
+~/.local/share/vw-setup/current                    link to the one in use
+~/.local/bin/update.sh                             link to current/update.sh
+~/.local/share/vw-setup/{vwreport,vwupdate}.py     links into current
+```
+
+Switching release replaces the `current` link in one rename, so an
+interruption leaves either the old set or the new one. The chosen steps are
+stored in each release as `steps.json`.
+
+### Making a release (owner)
+
+1. Once: `python3 update/release.py keygen` (or `vwsign keygen setup`), put the
+   public key in `PUBLIC_KEYS` in `update/vwupdate.py`, and keep the private
+   key off the repository and the server.
+2. Raise `VERSION` in `update/vwupdate.py`, commit and tag `v<version>`.
+3. `python3 update/release.py build --out <dir>`, then run the `gh release
+   create` command it prints. The two files must be on the latest release.
+
+A release holds exactly `vwupdate.py`, `vwreport.py` and `update.sh.tmpl`.
+Installed copies refuse any other set, so adding a file means a manual
+`vwupdate.py install` on each machine. Do not publish a later GitHub release
+without the two files: machines would find nothing to install.
+
 ## sudo and cron
 
 On Linux the update commands need `sudo`, and cron has no tty, so they must
@@ -61,7 +92,7 @@ work without a password prompt — set that up via `/etc/sudoers.d/`.
 
 ## Files
 
-- `install.sh` — runs the generator, installs to `~/.local/bin`, schedules it.
-- `generate.py` — renders `update.sh` from the template + commands.json.
-- `update.sh.tmpl` — the script template (`__COMMANDS__` and `__STEPS__` are the substitution points).
-- `commands.json` — candidate update commands per OS.
+- `install.sh`: runs the generator, installs to `~/.local/bin`, schedules it.
+- `generate.py`: renders `update.sh` from the template + commands.json, and writes `steps.json`.
+- `update.sh.tmpl`: the script template (`__COMMANDS__` and `__STEPS__` are the substitution points).
+- `commands.json`: candidate update commands per OS.
