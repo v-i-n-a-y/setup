@@ -465,11 +465,10 @@ def note(result: str) -> None:
 
 
 def log(line: str) -> None:
-    with (
-        contextlib.suppress(OSError),
-        open(Path.home() / "update.log", "a", encoding="utf-8") as f,
-    ):
-        f.write(f"{time.ctime()}: {line}\n")
+    # Two statements: the parenthesised "with" needs a newer Python than 3.8.
+    with contextlib.suppress(OSError):  # noqa: SIM117
+        with open(Path.home() / "update.log", "a", encoding="utf-8") as f:
+            f.write(f"{time.ctime()}: {line}\n")
 
 
 def update() -> str:

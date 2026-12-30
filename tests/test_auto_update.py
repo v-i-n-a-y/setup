@@ -351,6 +351,52 @@ class Signatures(unittest.TestCase):
                 self.assertFalse(vwupdate.ed25519_verify(public, bytes(bad), msg))
         self.assertFalse(vwupdate.ed25519_verify(bytes(31), bytes(64), b""))
 
+    def test_signatures_made_elsewhere(self):
+        """Published signatures, not ones this repository's signer produced."""
+        for public, msg, sig in (  # RFC 8032, section 7.1, tests 1 and 2
+            (
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                b"",
+                (
+                    "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+                    "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+                ),
+            ),
+            (
+                "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+                b"r",
+                (
+                    "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+                    "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+                ),
+            ),
+        ):
+            public, sig = bytes.fromhex(public), bytes.fromhex(sig)
+            self.assertTrue(vwupdate.ed25519_verify(public, sig, msg))
+        # The "release" entry of the licence service's spec/vectors.json, the
+        # format vwsign produces (there for product demo-app, target linux).
+        sha = "85ebff07175145475a29610a59842c3f0e9b74d72ce23b3c535bd01eeca62027"
+        msg = f"VW-RELEASE1\ndemo-app\n1.3.0\nstable\nlinux-x86_64\n13\n{sha}"
+        self.assertEqual(
+            vwupdate.release_string("1.3.0", 13, sha),
+            msg.replace("demo-app", "setup").replace("linux-x86_64", "any").encode(),
+        )
+        self.assertTrue(
+            vwupdate.ed25519_verify(
+                base64.b64decode("Kay64UG8yvCyLhqU000LxzYeUm0L/hLIl5S8kyKWbdc="),
+                base64.b64decode(
+                    "4srXuE/frNfaX9UyfhDUgSWQJsLmIAFJmeD40cqWQQYTCfh/8rKpv1JAenXH86+M"
+                    "KvKqTmyPyYdcwolNTCy3DA=="
+                ),
+                msg.encode(),
+            )
+        )
+
+    def test_production_copy_refuses_plain_http(self):
+        for base in (vwupdate.RELEASES_URL, vwupdate.LICENCE_URL):
+            self.assertTrue(base.startswith("https://"))
+            self.assertFalse(vwupdate._scheme_ok("http://127.0.0.1:1/x", base))
+
 
 class Updates(Base):
     def test_valid_key_updates_and_keeps_steps(self):
@@ -575,6 +621,11 @@ class Installing(Base):
                 check=True,
             )
             (old / name).write_bytes(r.stdout)
+        # keep the old script, too, on the stubs rather than the machine's tools
+        self.patch(
+            old / "update.sh.tmpl",
+            ('export PATH="', f'export PATH="{self.tmp}/stubs:'),
+        )
         commands = [
             {"command": s["command"], "description": s["name"]} for s in STEPS
         ] + [{"command": "echo never", "description": "Not chosen"}]
