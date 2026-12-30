@@ -6,10 +6,11 @@
     vwupdate.py run         check now (update.sh does this after its own steps)
     vwupdate.py install     adopt the installed update.sh (or --steps FILE)
 
-A release is installed only when all of these hold: a release public key is
-built into the installed copy, the licence server confirms this machine's
-licence in answer to a signed request made now, and the release is signed by
-that key and newer than what is installed. Anything else changes nothing.
+Releases come from the licence server and nowhere else. One is installed only
+when all of these hold: a release public key is built into the installed copy,
+the server confirms this machine's licence in answer to a signed check-in made
+now, and the release that answer offers is signed by that key and newer than
+what is installed. Anything else changes nothing.
 
 Standard library only (Python 3.8+).
 """
@@ -39,14 +40,11 @@ from urllib.parse import urlsplit
 
 VERSION = "1.1.0"  # of the whole installed set; a release must raise it
 
-# Base64 Ed25519 public keys that releases are signed with (release.py keygen).
+# Base64 Ed25519 public keys that releases are signed with (vwsign keygen setup).
 # While this is empty, automatic updating is off.
 PUBLIC_KEYS: tuple = ()
 
 LICENCE_URL = "https://license.vinaywilliams.com"
-RELEASES_URL = "https://github.com/v-i-n-a-y/setup/releases"
-MANIFEST_NAME = "setup-update.json"
-BUNDLE_NAME = "setup-update.bundle"
 
 # The only files a release may contain.
 FILES = ("vwupdate.py", "vwreport.py", "update.sh.tmpl")
@@ -187,12 +185,19 @@ def version_tuple(text) -> tuple:
     return tuple(int(g) for g in m.groups())
 
 
-def check_manifest(data: bytes) -> dict:
-    m = json.loads(data.decode("utf-8"))
-    if not isinstance(m, dict):
-        raise TypeError("manifest is not an object")
-    version_tuple(m.get("version"))
-    size, sha, sig = m.get("size"), m.get("sha256"), m.get("signature")
+def check_offer(offer, have: str):
+    """The check-in's update object, proved before anything is downloaded.
+
+    Returns (version, size, sha256), or None when it is not newer than have.
+    """
+    if not isinstance(offer, dict):
+        raise TypeError("the offered update is not an object")
+    version = offer.get("version")
+    if version_tuple(version) <= version_tuple(have):
+        return None
+    if offer.get("channel") != "stable" or offer.get("target") != "any":
+        raise ValueError("the offered update is for another channel or target")
+    size, sha, sig = offer.get("size"), offer.get("sha256"), offer.get("signature")
     if type(size) is not int or not 0 < size <= MAX_BUNDLE:
         raise ValueError("bad size")
     if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha):
@@ -200,15 +205,17 @@ def check_manifest(data: bytes) -> dict:
     if not isinstance(sig, str):
         raise TypeError("no signature")
     signature = base64.b64decode(sig, validate=True)
-    msg = release_string(m["version"], size, sha)
+    # The product, channel and target in the signed bytes are the ones this copy
+    # expects, so a release signed for anything else fails here.
+    msg = release_string(version, size, sha)
     if not any(
         ed25519_verify(base64.b64decode(k), signature, msg) for k in PUBLIC_KEYS
     ):
         raise ValueError("bad signature")
-    return m
+    return version, size, sha
 
 
-# ---- network ----
+# ---- the licence server ----
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -216,25 +223,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _scheme_ok(url: str, base: str) -> bool:
-    """https only. Plain http is accepted only for a base on this machine (tests)."""
+class Refused(Exception):
+    """The server did not give a clear yes."""
+
+
+def _secure(url: str) -> bool:
+    """https only. Plain http is accepted only for a server on this machine (tests)."""
     u = urlsplit(url)
-    if u.scheme == "https":
-        return True
-    local = urlsplit(base)
-    return (
-        local.scheme == "http"
-        and local.hostname == "127.0.0.1"
-        and u.scheme == "http"
-        and u.hostname == "127.0.0.1"
-    )
-
-
-class _SafeRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not _scheme_ok(newurl, RELEASES_URL):
-            return None
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+    return u.scheme == "https" or (u.scheme == "http" and u.hostname == "127.0.0.1")
 
 
 def _read(resp, limit: int) -> bytes:
@@ -244,73 +240,92 @@ def _read(resp, limit: int) -> bytes:
     return data
 
 
-def download(url: str, limit: int) -> bytes:
-    if not _scheme_ok(url, RELEASES_URL):
-        raise ValueError("refusing a release source that is not https")
-    opener = urllib.request.build_opener(_SafeRedirect)
-    req = urllib.request.Request(url, headers={"User-Agent": "vw-setup-updater"})
-    with opener.open(req, timeout=TIMEOUT) as resp:
-        return _read(resp, limit)
+class LicenceServer:
+    """Signed requests as this installation, to LICENCE_URL and nowhere else."""
 
+    def __init__(self):
+        self.v = _vwreport()
+        state, self.seed = self.v.load_state(), self.v.load_seed()
+        self.installation = (
+            state.get("installation_id") if isinstance(state, dict) else None
+        )
+        self.offset = 0.0  # learnt from the server when this clock is wrong
+        self.opener = urllib.request.build_opener(_NoRedirect)
+        if not self.seed or not isinstance(self.installation, str):
+            raise Refused("not enrolled")
+        # the constant must be https; only the tests replace it
+        if not _secure(LICENCE_URL):
+            raise Refused("not https")
 
-def licence_active() -> bool:
-    """Ask the server, now, with a signed request. Only a clear yes counts."""
-    v = _vwreport()
-    state, seed = v.load_state(), v.load_seed()
-    installation = state.get("installation_id") if isinstance(state, dict) else None
-    if not seed or not isinstance(installation, str):
-        return False
-    if not _scheme_ok(LICENCE_URL, LICENCE_URL):
-        return False
-    path = "/v1/checkin"
-    body = json.dumps(
-        {
-            "app_version": VERSION,
-            "os": v.os_name(),
-            "arch": v.arch_name(),
-            "target": "any",
-            "channel": "stable",
-        }
-    ).encode()
-    opener = urllib.request.build_opener(_NoRedirect)
-    offset = 0.0
-    for attempt in (0, 1):
-        ts = str(int(time.time() + offset))
-        nonce = os.urandom(16).hex()
-        sig = v.ed25519_sign(seed, v.signing_string("POST", path, ts, nonce, body))
-        req = urllib.request.Request(
-            LICENCE_URL + path,
-            data=body,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
+    def signed(self, method: str, path: str, body: bytes = b"") -> dict:
+        for attempt in (0, 1):
+            ts = str(int(time.time() + self.offset))
+            nonce = os.urandom(16).hex()
+            msg = self.v.signing_string(method, path, ts, nonce, body)
+            sig = self.v.ed25519_sign(self.seed, msg)
+            headers = {
                 "User-Agent": "vw-setup-updater",
-                "X-VW-Installation": installation,
+                "X-VW-Installation": self.installation,
                 "X-VW-Timestamp": ts,
                 "X-VW-Nonce": nonce,
                 "X-VW-Signature": base64.b64encode(sig).decode(),
-            },
-        )
+            }
+            if body:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(
+                LICENCE_URL + path, data=body or None, method=method, headers=headers
+            )
+            try:
+                with self.opener.open(req, timeout=TIMEOUT) as resp:
+                    if resp.status != 200:
+                        raise Refused(str(resp.status))
+                    answer = json.loads(_read(resp, MAX_ANSWER).decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                try:  # a wrong clock is the one refusal worth a second try
+                    refusal = json.loads(_read(e, MAX_ANSWER).decode("utf-8"))
+                    if attempt or refusal["error"] != "clock_skew":
+                        raise Refused(str(e.code))
+                    server = time.strptime(refusal["server_time"], "%Y-%m-%dT%H:%M:%SZ")
+                    self.offset = calendar.timegm(server) - time.time()
+                except (KeyError, TypeError, ValueError):
+                    raise Refused(str(e.code)) from None
+                continue
+            if not isinstance(answer, dict):
+                raise Refused("unreadable answer")
+            return answer
+        raise Refused("clock")
+
+    def checkin(self, have: str) -> dict:
+        """The answer to a check-in, only if it confirms the licence."""
+        body = json.dumps(
+            {
+                "app_version": have,
+                "os": self.v.os_name(),
+                "arch": self.v.arch_name(),
+                "target": "any",
+                "channel": "stable",
+            }
+        ).encode()
+        answer = self.signed("POST", "/v1/checkin", body)
+        licence = answer.get("licence")
+        if not isinstance(licence, dict) or licence.get("status") != "active":
+            raise Refused("licence not active")
+        return answer
+
+    def download(self, version: str, size: int) -> bytes:
+        link = self.signed("GET", f"/v1/updates/{version}/download?target=any")
+        url = link.get("url")
+        # The link must stay on the server: its token is the permission.
+        if not isinstance(url, str) or not url.startswith(LICENCE_URL + "/v1/dl/"):
+            raise Refused("the download link is not on the licence server")
+        req = urllib.request.Request(url, headers={"User-Agent": "vw-setup-updater"})
         try:
-            with opener.open(req, timeout=TIMEOUT) as resp:
+            with self.opener.open(req, timeout=TIMEOUT) as resp:
                 if resp.status != 200:
-                    return False
-                answer = json.loads(_read(resp, MAX_ANSWER).decode("utf-8"))
+                    raise Refused(str(resp.status))
+                return _read(resp, size)
         except urllib.error.HTTPError as e:
-            if attempt:
-                return False
-            try:  # a wrong clock is the one refusal worth a second try
-                refusal = json.loads(_read(e, MAX_ANSWER).decode("utf-8"))
-                if refusal["error"] != "clock_skew":
-                    return False
-                server = time.strptime(refusal["server_time"], "%Y-%m-%dT%H:%M:%SZ")
-                offset = calendar.timegm(server) - time.time()
-            except (KeyError, TypeError, ValueError):
-                return False
-            continue
-        licence = answer.get("licence") if isinstance(answer, dict) else None
-        return isinstance(licence, dict) and licence.get("status") == "active"
-    return False
+            raise Refused(str(e.code)) from None
 
 
 # ---- installed releases ----
@@ -483,20 +498,23 @@ def update() -> str:
     reason = left_alone(release)
     if reason:
         return f"off: {reason}"
-    if not licence_active():
+    have = installed_version(release)
+    try:
+        server = LicenceServer()
+        answer = server.checkin(have)
+    except Refused:
         return "no confirmed licence; nothing changed"
     checkpoint("licensed")
-    have = installed_version(release)
-    manifest = check_manifest(
-        download(f"{RELEASES_URL}/latest/download/{MANIFEST_NAME}", MAX_ANSWER)
-    )
-    want = manifest["version"]
-    if version_tuple(want) <= version_tuple(have):
+    offer = answer.get("update")
+    offered = None if offer is None else check_offer(offer, have)
+    if not offered:
         return f"up to date ({have})"
-    data = download(f"{RELEASES_URL}/download/v{want}/{BUNDLE_NAME}", manifest["size"])
-    if len(data) != manifest["size"] or (
-        hashlib.sha256(data).hexdigest() != manifest["sha256"]
-    ):
+    want, size, sha = offered
+    try:
+        data = server.download(want, size)
+    except Refused as e:
+        return f"nothing changed: the download was refused ({e})"
+    if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
         return "refused: the download does not match its signature"
     content = json.loads(data.decode("utf-8"))["files"]
     if sorted(content) != sorted(FILES):

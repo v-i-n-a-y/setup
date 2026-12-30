@@ -8,9 +8,11 @@ Every test has its own temporary HOME, a licence server and release source on
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -20,35 +22,78 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "update"), str(ROOT / "report")]
 
-import release
+import pack
 import vwreport
 import vwupdate
 
 SEED = os.urandom(32)  # throwaway release key, made afresh for each run
-PUBLIC = release.public_of(SEED)
+PUBLIC = base64.b64encode(vwreport.ed25519_public(SEED)).decode()
 INSTALLATION = "0f8fad5b-d9cb-469f-a165-70867728950e"
 STEPS = [
     {"command": 'echo one >> "$HOME/ran"', "name": "It's step one"},
     {"command": "echo 'two words' >> \"$HOME/ran\"", "name": "Step two"},
 ]
+TEST_TIMEOUT = 5
+VWSIGN = shutil.which("vwsign")
 OLD_COMMIT = "4a9dea5"  # the last version before automatic updates
 NAMELESS_COMMIT = "c012fa9"  # before steps had names
 
 
+# validTargets and errorStatus in server/core.go and public.go
+TARGETS = [
+    "linux-x86_64",
+    "linux-aarch64",
+    "macos-aarch64",
+    "macos-x86_64",
+    "windows-x86_64",
+    "any",
+]
+STATUS = {
+    "bad_request": 400,
+    "bad_signature": 401,
+    "unknown_installation": 401,
+    "clock_skew": 401,
+    "replay": 401,
+    "licence_revoked": 403,
+    "licence_expired": 403,
+    "not_found": 404,
+    "internal": 500,
+}
+# the fields of the check-in's update object that a client reads
+FIELDS = ["version", "channel", "target", "size", "sha256", "signature"]
+
+
+def rfc3339(t=None):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
 class Server:
-    """A licence server (check-in as licenced validates it) and release assets."""
+    """licenced's public listener, as server/public.go has it, and no more.
+
+    check-in: signed(), handleCheckin() and selectUpdate(); download link:
+    handleDownloadLink(); the file: handleDownload().
+    """
 
     def __init__(self):
-        self.mode = "active"
-        self.assets: dict = {}
+        self.status = "active"  # or "revoked", "expired", "released"
+        self.releases: list = []
         self.requests: list = []
         self.public_key = b""
         self.delay = 0.0
+        self.clock = 0  # how far the server's clock is from the machine's
+        self.mode = ""  # an answer a faithful server would not give
+        self.offered = None  # likewise: the update object, whatever is published
+        self.link = None  # likewise: the download url
+        self.cut = ""  # "connection" or "length"
+        self.hooks: dict = {}
+        self.nonces: set = set()
+        self.tokens: dict = {}
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -63,22 +108,34 @@ class Server:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def json(self, status, obj):
+                body = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
+                self.send(status, body)
+
+            def error(self, code, **extra):
+                self.json(STATUS[code], {"error": code, **extra})
+
             def do_POST(self):
                 server.requests.append(self.path)
                 body = self.rfile.read(int(self.headers["Content-Length"]))
-                server.checkin(self, body)
+                if self.path != "/v1/checkin":
+                    return self.error("not_found")
+                time.sleep(server.delay)
+                if server.signed(self, body):
+                    server.checkin(self, json.loads(body))
 
             def do_GET(self):
                 server.requests.append(self.path)
-                time.sleep(server.delay)
-                prefix = "/releases/latest/download/"
-                if self.path.startswith(prefix):  # redirects, as GitHub does
-                    target = "/releases/asset/" + self.path[len(prefix) :]
-                    return self.send(302, b"", [("Location", target)])
-                name = self.path.rsplit("/", 1)[1]
-                if name not in server.assets:
-                    return self.send(404, b"")
-                self.send(200, server.assets[name])
+                url = urlsplit(self.path)
+                m = re.fullmatch("/v1/updates/([^/]+)/download", url.path)
+                if m:
+                    if server.signed(self, b""):
+                        target = parse_qs(url.query).get("target", [""])[0]
+                        server.download_link(self, m[1], target)
+                elif url.path.startswith("/v1/dl/"):
+                    server.file(self, url.path[len("/v1/dl/") :])
+                else:
+                    self.error("not_found")
 
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.http.handle_error = lambda *a: None
@@ -87,43 +144,77 @@ class Server:
             target=self.http.serve_forever, args=(0.05,), daemon=True
         ).start()
 
-    def checkin(self, h, body):
-        def answer(status, obj):
-            h.send(status, obj if isinstance(obj, bytes) else json.dumps(obj).encode())
+    def now(self):
+        return time.time() + self.clock
 
-        # The same checks as the real server's signed() and handleCheckin().
+    def licence(self):
+        return {
+            "status": self.status,
+            "expires_at": None,
+            "require_licence": False,
+            "contact_name": "Test",
+        }
+
+    def signed(self, h, body):
+        """signed() in public.go, in its order of checks."""
+        inst = h.headers["X-VW-Installation"]
         ts, nonce = h.headers["X-VW-Timestamp"], h.headers["X-VW-Nonce"]
-        msg = vwreport.signing_string("POST", h.path, ts, nonce, body)
-        sig = base64.b64decode(h.headers["X-VW-Signature"])
-        req = json.loads(body)
-        if h.path != "/v1/checkin" or len(nonce) != 32:
-            return answer(400, {"error": "bad_request"})
-        if h.headers["X-VW-Installation"] != INSTALLATION:
-            return answer(401, {"error": "unknown_installation"})
+        sig = base64.b64decode(h.headers["X-VW-Signature"] or "")
+        if not (inst and re.fullmatch("[0-9]{1,12}", ts or "") and len(sig) == 64):
+            return h.error("bad_request")
+        if not re.fullmatch("[0-9a-f]{32}", nonce or ""):
+            return h.error("bad_request")
+        if abs(self.now() - int(ts)) > 300:
+            return h.error("clock_skew", server_time=rfc3339(self.now()))
+        if inst != INSTALLATION:
+            return h.error("unknown_installation")
+        msg = vwreport.signing_string(h.command, h.path, ts, nonce, body)
         if not vwupdate.ed25519_verify(self.public_key, sig, msg):
-            return answer(401, {"error": "bad_signature"})
-        vwupdate.version_tuple(req["app_version"])
-        if req["target"] != "any" or req["channel"] != "stable":
-            return answer(400, {"error": "bad_request"})
-        mode = self.mode
-        if mode == "skew":
-            if abs(int(ts) - (time.time() + 3600)) > 300:
-                later = time.gmtime(time.time() + 3600)
-                return answer(
-                    401,
-                    {
-                        "error": "clock_skew",
-                        "server_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", later),
-                    },
-                )
-            mode = "active"
-        ok = {"licence": {"status": "active"}, "update": None}
-        answers = {
-            "active": (200, ok),
-            "disabled": (403, {"error": "licence_revoked"}),
-            "expired": (403, {"error": "licence_expired"}),
-            "released": (401, {"error": "unknown_installation"}),
-            "revoked-200": (200, {"licence": {"status": "revoked"}}),
+            return h.error("bad_signature")
+        if self.status == "released":
+            return h.error("unknown_installation")
+        if nonce in self.nonces:
+            return h.error("replay")
+        self.nonces.add(nonce)
+        if self.status != "active":
+            return h.error(f"licence_{self.status}", licence=self.licence())
+        return True
+
+    def select(self, channel, target, have):
+        """selectUpdate(): the newest release of this product above have."""
+        best, best_version = None, vwupdate.version_tuple(have)
+        for r in self.releases:
+            if r["product"] != "setup" or r["target"] not in (target, "any"):
+                continue
+            if channel != "beta" and r["channel"] != "stable":
+                continue
+            if vwupdate.version_tuple(r["version"]) > best_version:
+                best, best_version = r, vwupdate.version_tuple(r["version"])
+        if not best:
+            return None
+        return dict({k: best[k] for k in FIELDS}, notes="", published_at=rfc3339())
+
+    def checkin(self, h, req):
+        try:
+            vwupdate.version_tuple(req["app_version"])
+        except ValueError:
+            return h.error("bad_request")
+        if req["target"] not in TARGETS or req["channel"] not in (
+            "stable",
+            "beta",
+        ):
+            return h.error("bad_request")
+        update = self.offered
+        if update is None:
+            update = self.select(req["channel"], req["target"], req["app_version"])
+        ok = {
+            "licence": self.licence(),
+            "update": update,
+            "server_time": rfc3339(self.now()),
+            "checkin_interval_seconds": 86400,
+        }
+        hostile = {
+            "revoked-200": (200, dict(ok, licence={"status": "revoked"})),
             "error": (500, ok),
             "created": (201, ok),
             "html": (200, b"<html>Sign in to the network</html>"),
@@ -132,12 +223,77 @@ class Server:
             "empty": (200, {}),
             "huge": (200, b" " * 100000 + json.dumps(ok).encode()),
         }
-        if mode == "redirect":
+        if self.mode == "redirect":
             return h.send(307, b"", [("Location", self.url + "/elsewhere")])
-        if mode == "hang":
-            time.sleep(3)
+        if self.mode == "hang":
+            time.sleep(TEST_TIMEOUT + 2)
             return None
-        return answer(*answers[mode])
+        h.json(*hostile.get(self.mode, (200, ok)))
+        self.hooks.pop("after_checkin", lambda: None)()
+        return None
+
+    def find(self, version, target):
+        for r in self.releases:
+            if (
+                r["product"] == "setup"
+                and r["version"] == version
+                and r["target"] in (target, "any")
+            ):
+                return r
+        return None
+
+    def download_link(self, h, version, target):
+        if target not in TARGETS:
+            return h.error("bad_request")
+        release = self.find(version, target)
+        if not release:
+            return h.error("not_found")
+        token = os.urandom(12).hex()
+        self.tokens[token] = release
+        url = self.link or f"{self.url}/v1/dl/{token}"
+        h.json(200, {"url": url, "expires_in": 600})
+        self.hooks.pop("after_link", lambda: None)()
+        return None
+
+    def file(self, h, token):
+        release = self.tokens.get(token)
+        # a token dies with its licence or its release
+        if release not in self.releases or self.status != "active":
+            return h.error("not_found")
+        data = release["data"]
+        if self.cut == "length":  # shorter than published, and says so
+            data = data[: len(data) // 2]
+        h.send_response(200)
+        h.send_header("Content-Type", "application/octet-stream")
+        h.send_header("Content-Length", str(len(data)))
+        h.end_headers()
+        if self.cut == "connection":  # promises it all, then hangs up
+            data = data[: len(data) // 2]
+            h.close_connection = True
+        h.wfile.write(data)
+        return None
+
+    def publish(self, data, seed=SEED, **fields):
+        """A release as addArtifact() stores it."""
+        release = dict(
+            {"product": "setup", "channel": "stable", "target": "any"},
+            data=data,
+            size=len(data),
+            sha256=hashlib.sha256(data).hexdigest(),
+            **fields,
+        )
+        msg = "\n".join(
+            ["VW-RELEASE1"]
+            + [
+                str(release[k])
+                for k in ("product", "version", "channel", "target", "size", "sha256")
+            ]
+        ).encode()
+        release["signature"] = base64.b64encode(
+            vwreport.ed25519_sign(seed, msg)
+        ).decode()
+        self.releases.append(release)
+        return release
 
     def close(self):
         self.http.shutdown()
@@ -178,9 +334,7 @@ class Base(unittest.TestCase):
             ("PUBLIC_KEYS: tuple = ()", f"PUBLIC_KEYS: tuple = ({key!r},)" if key else
              "PUBLIC_KEYS: tuple = ()"),
             ('"https://license.vinaywilliams.com"', repr(self.server.url)),
-            ('"https://github.com/v-i-n-a-y/setup/releases"',
-             repr(self.server.url + "/releases")),
-            ("TIMEOUT = 30", "TIMEOUT = 1"),
+            ("TIMEOUT = 30", f"TIMEOUT = {TEST_TIMEOUT}"),
             *([(f'VERSION = "{vwupdate.VERSION}"', f'VERSION = "{version}"')]
               if version else []),
         )  # fmt: skip
@@ -234,34 +388,13 @@ class Base(unittest.TestCase):
         )
         self.server.public_key = vwreport.ed25519_public(seed)
 
-    def offer(self, version="1.2.0", seed=SEED, change=None):
-        """Sign a release with the real signing tool and put it on the server."""
+    def offer(self, version="1.2.0", seed=SEED, change=None, **fields):
+        """Pack with pack.py, sign with the throwaway key, publish."""
         repo = self.checkout(f"release-{len(list(self.tmp.iterdir()))}", version)
         if change:
             change(repo)
-        files = {
-            "vwupdate.py": repo / "update" / "vwupdate.py",
-            "vwreport.py": repo / "report" / "vwreport.py",
-            "update.sh.tmpl": repo / "cron" / "update.sh.tmpl",
-        }
-        bundle = json.dumps(
-            {"files": {n: p.read_text("utf-8") for n, p in files.items()}}
-        ).encode()
-        sha = hashlib.sha256(bundle).hexdigest()
-        sig = vwreport.ed25519_sign(
-            seed, vwupdate.release_string(version, len(bundle), sha)
-        )
-        self.server.assets = {
-            vwupdate.BUNDLE_NAME: bundle,
-            vwupdate.MANIFEST_NAME: json.dumps(
-                {
-                    "version": version,
-                    "size": len(bundle),
-                    "sha256": sha,
-                    "signature": base64.b64encode(sig).decode(),
-                }
-            ).encode(),
-        }
+        self.server.releases = []
+        return self.server.publish(pack.bundle(repo), seed, version=version, **fields)
 
     @property
     def share(self):
@@ -289,9 +422,9 @@ class Base(unittest.TestCase):
         """The installed update.sh still runs the chosen steps, in order."""
         ran = self.home / "ran"
         ran.unlink(missing_ok=True)
-        mode, self.server.mode = self.server.mode, "disabled"
+        status, self.server.status = self.server.status, "revoked"
         r = self.run_cmd("/bin/bash", self.home / ".local" / "bin" / "update.sh")
-        self.server.mode = mode
+        self.server.status = status
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(ran.read_text(), "one\ntwo words\n")
 
@@ -321,7 +454,7 @@ class Base(unittest.TestCase):
         self.assertIn(expected, out)
         self.assertEqual(self.snapshot(), before)
         if not asked_for_release:
-            self.assertFalse([p for p in self.server.requests if "releases" in p])
+            self.assertFalse([p for p in self.server.requests if "/v1/checkin" != p])
         self.assertFalse(list((self.share / "releases").glob(".staging-*")))
 
 
@@ -392,10 +525,43 @@ class Signatures(unittest.TestCase):
             )
         )
 
-    def test_production_copy_refuses_plain_http(self):
-        for base in (vwupdate.RELEASES_URL, vwupdate.LICENCE_URL):
-            self.assertTrue(base.startswith("https://"))
-            self.assertFalse(vwupdate._scheme_ok("http://127.0.0.1:1/x", base))
+    def test_signed_requests_of_the_protocol(self):
+        """spec/vectors.json "signed_requests": Ed25519 is deterministic."""
+        seed = bytes(range(32))
+        for method, path, nonce, body, want in (
+            (
+                "POST",
+                "/v1/checkin",
+                "000102030405060708090a0b0c0d0e0f",
+                (
+                    b'{"app_version":"1.2.3","os":"linux","arch":"x86_64",'
+                    b'"target":"linux-x86_64","channel":"stable"}'
+                ),
+                (
+                    "ez1TyYb/K+0ltyXanPzFS0CBZ/1WjThr3lkssmmzct0q"
+                    "NwEgMeJphVpYcqp3f5QTHEJU5ZwA0aHC9fmbUgcwBQ=="
+                ),
+            ),
+            (
+                "GET",
+                "/v1/updates/1.3.0/download?target=linux-x86_64",
+                "ffeeddccbbaa99887766554433221100",
+                b"",
+                (
+                    "R0dXUDYHh8sOyOB34BT46UQsUdiJGwKVMNBwtwNP8TVl"
+                    "QBP6swVnKIYMNE5uNAKRabGI4bZZdYfG2tjbI5twCw=="
+                ),
+            ),
+        ):
+            msg = vwreport.signing_string(method, path, "1794300000", nonce, body)
+            sig = vwreport.ed25519_sign(seed, msg)
+            self.assertEqual(base64.b64encode(sig).decode(), want)
+
+    def test_production_copy_uses_https_only(self):
+        self.assertEqual(vwupdate.LICENCE_URL, "https://license.vinaywilliams.com")
+        self.assertFalse(vwupdate._secure("http://license.vinaywilliams.com/v1"))
+        source = (ROOT / "update" / "vwupdate.py").read_text(encoding="utf-8")
+        self.assertNotIn("github", source.lower())
 
 
 class Updates(Base):
@@ -421,8 +587,12 @@ class Updates(Base):
 
     def test_wrong_clock(self):
         self.ready()
-        self.server.mode = "skew"
+        self.server.clock = 3600
         self.assertIn("updated", self.update())
+        paths = [p.split("?")[0] for p in self.server.requests]
+        # refused once, then the same offset serves the download link
+        self.assertEqual(paths.count("/v1/checkin"), 2)
+        self.assertEqual(paths.count("/v1/updates/1.2.0/download"), 1)
 
     def test_no_key_is_silent(self):
         self.install()
@@ -440,10 +610,13 @@ class Updates(Base):
 
     def test_licence_not_confirmed(self):
         self.ready()
+        for status in ("revoked", "expired", "released"):
+            with self.subTest(status):
+                self.server.status, self.server.requests = status, []
+                self.assert_refused("no confirmed licence", asked_for_release=False)
+                self.assertEqual(self.server.requests, ["/v1/checkin"])
+        self.server.status = "active"
         for mode in [
-            "disabled",
-            "expired",
-            "released",
             "revoked-200",
             "error",
             "created",
@@ -458,9 +631,13 @@ class Updates(Base):
             with self.subTest(mode):
                 self.server.mode, self.server.requests = mode, []
                 self.assert_refused("nothing changed", asked_for_release=False)
-                self.assertIn("/v1/checkin", self.server.requests)
-                self.assertNotIn("/elsewhere", self.server.requests)
-                self.assertEqual(self.version(), "1.1.0")
+                self.assertEqual(self.server.requests, ["/v1/checkin"])
+        self.assertEqual(self.version(), "1.1.0")
+
+    def test_unknown_to_the_server(self):
+        self.ready()
+        self.server.public_key = vwreport.ed25519_public(os.urandom(32))
+        self.assert_refused("no confirmed licence", asked_for_release=False)
 
     def test_server_unreachable(self):
         self.install(self.repo)
@@ -478,40 +655,138 @@ class Updates(Base):
         self.assert_refused("no release key", asked_for_release=False)
         self.assertEqual(self.server.requests, [])
 
+    def assert_nothing_fetched(self):
+        self.assertFalse([p for p in self.server.requests if p != "/v1/checkin"])
+
+    def test_no_release_offered(self):
+        self.ready()
+        self.server.releases = []
+        self.assert_refused("up to date", asked_for_release=False)
+
     def test_bad_signature(self):
         self.ready()
         self.offer(seed=os.urandom(32))
         self.assert_refused("bad signature")
-        self.assertFalse([p for p in self.server.requests if "bundle" in p])
+        self.assert_nothing_fetched()
 
     def test_version_changed_after_signing(self):
         self.ready()
-        m = json.loads(self.server.assets[vwupdate.MANIFEST_NAME])
-        m["version"] = "9.0.0"
-        self.server.assets[vwupdate.MANIFEST_NAME] = json.dumps(m).encode()
+        self.server.releases[0]["version"] = "9.0.0"
         self.assert_refused("bad signature")
+        self.assert_nothing_fetched()
 
     def test_tampered_file(self):
         self.ready()
-        bundle = self.server.assets[vwupdate.BUNDLE_NAME]
-        for bad in (bundle.replace(b"Reporting", b"Repurting", 1), bundle + b" "):
-            self.assertNotEqual(bad, bundle)
-            self.server.assets[vwupdate.BUNDLE_NAME] = bad
-            out = self.update()
-            self.assertRegex(out, "does not match|too large")
+        release = self.server.releases[0]
+        good = release["data"]
+        for bad in (good.replace(b"Reporting", b"Repurting", 1), good + b" "):
+            self.assertNotEqual(bad, good)
+            release["data"] = bad
+            self.assertRegex(self.update(), "does not match|too large")
             self.assertEqual(self.version(), "1.1.0")
 
-    def test_malformed_manifest(self):
+    def test_file_cut_short(self):
         self.ready()
-        for bad in (b"<html>", b"[]", b"{}", b'{"version":"1.2"}', b"\xff"):
-            self.server.assets[vwupdate.MANIFEST_NAME] = bad
-            self.assert_refused("nothing changed")
+        for how in ("connection", "length"):
+            with self.subTest(how):
+                self.server.cut = how
+                self.assert_refused("does not match")
+
+    def test_release_withdrawn_before_the_link(self):
+        self.ready()
+        self.server.hooks["after_checkin"] = self.server.releases.clear
+        self.assert_refused("download was refused (404)")
+
+    def test_release_withdrawn_before_the_file(self):
+        self.ready()
+        self.server.hooks["after_link"] = self.server.releases.clear
+        self.assert_refused("download was refused (404)")
+
+    def revoke(self):
+        self.server.status = "revoked"
+
+    def test_key_disabled_before_the_link(self):
+        self.ready()
+        self.server.hooks["after_checkin"] = self.revoke
+        self.assert_refused("download was refused (403)")
+
+    def test_key_disabled_before_the_file(self):
+        self.ready()
+        self.server.hooks["after_link"] = self.revoke
+        self.assert_refused("download was refused (404)")
+
+    def test_link_elsewhere(self):
+        self.ready()
+        other = Server()
+        self.addCleanup(other.close)
+        for link in (
+            f"{other.url}/v1/dl/x",
+            self.server.url + ".example/v1/dl/x",
+            self.server.url + "@example.invalid/v1/dl/x",
+            self.server.url + "/elsewhere",
+        ):
+            with self.subTest(link):
+                self.server.link = link
+                self.assert_refused("not on the licence server")
+        self.assertEqual(other.requests, [])
+
+    def test_release_for_something_else(self):
+        """A faithful server never offers these to this machine."""
+        self.ready()
+        for fields in (
+            {"product": "other-app"},
+            {"channel": "beta"},
+            {"target": "macos-aarch64"},
+        ):
+            with self.subTest(fields):
+                self.offer(**fields)
+                self.assert_refused("up to date")
+
+    def test_release_for_something_else_offered_anyway(self):
+        """Validly signed, but for another product, channel or target."""
+        self.ready()
+        for fields, why in (
+            ({"product": "other-app"}, "bad signature"),
+            ({"channel": "beta"}, "another channel or target"),
+            ({"target": "macos-aarch64"}, "another channel or target"),
+        ):
+            release = self.offer(**fields)
+            for disguised in (False, True):
+                with self.subTest(fields, disguised=disguised):
+                    offered = {k: release[k] for k in FIELDS}
+                    if disguised:  # claims to be what was asked for
+                        offered.update(channel="stable", target="any")
+                    self.server.offered = offered
+                    self.assert_refused("bad signature" if disguised else why)
+                    self.assert_nothing_fetched()
+
+    def test_malformed_offer(self):
+        self.ready()
+        good = self.server.select("stable", "any", "1.1.0")
+        for bad in (
+            "1.2.0",
+            [],
+            {},
+            dict(good, version="1.2"),
+            dict(good, size=str(good["size"])),
+            dict(good, size=10**9),
+            dict(good, sha256="0"),
+            dict(good, signature=None),
+        ):
+            with self.subTest(bad=str(bad)[:60]):
+                self.server.offered = bad
+                self.assert_refused("nothing changed")
+        self.assert_nothing_fetched()
 
     def test_older_and_same_version(self):
         self.ready()
         for version in ("1.0.0", "1.1.0", "0.9.9"):
-            self.offer(version)
+            release = self.offer(version)
             self.assert_refused("up to date")
+            self.server.offered = {k: release[k] for k in FIELDS}  # offered anyway
+            self.assert_refused("up to date")
+            self.server.offered = None
+        self.assert_nothing_fetched()
 
     def test_version_not_matching_contents(self):
         self.ready()
@@ -717,33 +992,80 @@ class Installing(Base):
         self.assertEqual(self.server.requests, [])
 
 
-class SigningTool(Base):
-    def test_keygen_and_build(self):
-        key = self.tmp / "keys" / "release.key"
-        tool = self.repo / "update" / "release.py"
-        r = self.run_cmd(sys.executable, tool, "keygen", "--key", key)
+class Packing(Base):
+    def packed(self, repo):
+        out = self.tmp / "out"
+        r = self.run_cmd(sys.executable, repo / "update" / "pack.py", "--out", out)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(
-            self.run_cmd(sys.executable, tool, "keygen", "--key", key).returncode, 1
+        self.assertIn("vwsign sign --product setup", r.stdout)
+        return next(out.iterdir())
+
+    def test_no_key_no_release(self):
+        repo = self.checkout("keyless", key=None)
+        r = self.run_cmd(
+            sys.executable, repo / "update" / "pack.py", "--out", self.tmp / "out"
         )
-        build = [sys.executable, tool, "build", "--key", key, "--out", self.tmp / "out"]
-        self.assertEqual(self.run_cmd(*build).returncode, 1)  # key not built in
-        public = key.with_suffix(".pub").read_text().strip()
-        self.patch(self.repo / "update" / "vwupdate.py", (PUBLIC, public))
-        r = self.run_cmd(*build)
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse((self.tmp / "out").exists())
+
+    @unittest.skipUnless(VWSIGN, "vwsign is not installed")
+    def test_signed_by_vwsign(self):
+        """The real signing tool, with a throwaway key in the temporary HOME."""
+        keys = self.tmp / "keys"
+        r = self.run_cmd(VWSIGN, "keygen", "setup", "--out", keys)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.patch(
-            self.repo / "update" / "vwupdate.py",
-            (f'VERSION = "{vwupdate.VERSION}"', 'VERSION = "1.0.5"'),
-        )
-        self.install()
+        public = (keys / "release.pub").read_text().strip()
+        self.install(self.checkout("installed", key=public))
         self.enrol()
-        self.server.assets = {
-            p.name: p.read_bytes() for p in (self.tmp / "out").iterdir()
-        }
-        self.assertIn("updated from 1.0.5 to 1.1.0", self.update())
+        packed = self.packed(self.checkout("newer", "1.2.0", key=public))
+        r = self.run_cmd(
+            VWSIGN, "sign", "--key", keys / "release.key", "--product", "setup",
+            "--version", "1.2.0", "--channel", "stable", "--target", "any", packed,
+        )  # fmt: skip
+        self.assertEqual(r.returncode, 0, r.stderr)
+        signature = re.search("[A-Za-z0-9+/]{86}==", r.stdout)[0]
+        release = self.server.publish(packed.read_bytes(), version="1.2.0")
+        release["signature"] = signature
+        self.assertIn("updated from 1.1.0 to 1.2.0", self.update())
+
+
+def cases(suite):
+    for item in suite:
+        yield from cases(item) if isinstance(item, unittest.TestSuite) else [item]
+
+
+def side_by_side() -> int:
+    """Each test in its own process, several at once; each has its own HOME."""
+    names = [
+        t.id().split(".", 1)[1]
+        for t in cases(unittest.defaultTestLoader.loadTestsFromName(__name__))
+    ]
+
+    def one(name):
+        r = subprocess.run(
+            [sys.executable, __file__, name],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+        ran = re.search(r"^Ran (\d+) test", r.stderr, re.MULTILINE)
+        return name, r.returncode, int(ran[1]) if ran else 0, r.stderr
+
+    start, ran, failed, skipped = time.time(), 0, [], 0
+    with concurrent.futures.ThreadPoolExecutor(min(8, os.cpu_count() or 2)) as pool:
+        for name, code, count, output in pool.map(one, names):
+            ran += count
+            skipped += "skipped=" in output
+            if code or count != 1:
+                failed.append(name)
+                print(f"FAILED {name}\n{output}")
+    print(
+        f"Ran {ran} of {len(names)} tests in {time.time() - start:.0f}s, "
+        f"{len(failed)} failed, {skipped} skipped."
+    )
+    return 1 if failed or ran != len(names) else 0
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(side_by_side()) if len(sys.argv) == 1 else unittest.main()

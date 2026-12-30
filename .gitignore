@@ -1,3 +1,4 @@
 .DS_Store
 cron/update.sh
 cron/steps.json
+__pycache__/
