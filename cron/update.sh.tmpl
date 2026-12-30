@@ -105,4 +105,16 @@ __COMMANDS__
 if [[ $FAILED -eq 0 ]]; then finish ok; else finish failed; fi
 mkdir -p "$(dirname "$STAMP")" && date +%Y-%m > "$STAMP"
 notify "$FAILED"
+
+# Keep this updater itself current. It does nothing without a licence the
+# server confirms and a release signed with the built-in key (vwupdate.py
+# status), and never changes the result of the steps above.
+UPDATER="$HOME/.local/share/vw-setup/vwupdate.py"
+if [[ -f "$UPDATER" ]] && command -v python3 >/dev/null 2>&1; then
+    # macOS's python3 stub opens a dialog when the command line tools are gone.
+    if [[ "$OSTYPE" != darwin* || "$(command -v python3)" != /usr/bin/python3 ]] \
+        || xcode-select -p >/dev/null 2>&1; then
+        python3 "$UPDATER" run </dev/null >/dev/null 2>&1 || true
+    fi
+fi
 exit "$FAILED"

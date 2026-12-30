@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import platform
-import shlex
 import sys
 from pathlib import Path
 
@@ -18,8 +17,12 @@ ROOT = Path(__file__).resolve().parent
 TEMPLATE = ROOT / "update.sh.tmpl"
 COMMANDS = ROOT / "commands.json"
 OUTPUT = ROOT / "update.sh"
-PLACEHOLDER = "__COMMANDS__"
-STEPS_PLACEHOLDER = "__STEPS__"
+STEPS = ROOT / "steps.json"
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT.parent / "update"))
+
+from vwupdate import render
 
 
 def main() -> int:
@@ -35,8 +38,7 @@ def main() -> int:
         return 1
 
     print(f"{system.capitalize()} detected. Pick commands to include:")
-    selected: list[str] = []
-    names: list[str] = []
+    selected: list[dict] = []
     for entry in available:
         choice = (
             input(f"  include '{entry['description']}: {entry['command']}'? (y/N) ")
@@ -44,20 +46,17 @@ def main() -> int:
             .lower()
         )
         if choice == "y":
-            selected.append(entry["command"])
-            # Step name shown to whoever watches the run; the server caps it at 100.
-            names.append(entry["description"][:100])
+            # The name is shown to whoever watches the run; the server caps it at 100.
+            selected.append(
+                {"command": entry["command"], "name": entry["description"][:100]}
+            )
 
     if not selected:
         print("No commands selected; aborting.", file=sys.stderr)
         return 1
 
-    rendered = "\n".join(f"run {shlex.quote(cmd)}" for cmd in selected)
-    steps = " ".join(shlex.quote(name) for name in names)
-    template = TEMPLATE.read_text()
-    OUTPUT.write_text(
-        template.replace(STEPS_PLACEHOLDER, steps).replace(PLACEHOLDER, rendered)
-    )
+    OUTPUT.write_text(render(TEMPLATE.read_text(encoding="utf-8"), selected), "utf-8")
+    STEPS.write_text(json.dumps(selected), "utf-8")
     OUTPUT.chmod(0o755)
     print(f"Wrote {OUTPUT}")
     return 0

@@ -14,13 +14,21 @@ mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
 
 python3 "$SCRIPT_DIR/generate.py"
 
-mv "$SCRIPT_DIR/update.sh" "$INSTALL_DIR/update.sh"  # generate.py already chmods it 0755
-
 touch "$HOME/update.log"
 
 # Optional: install the run reporter and enrol with a licence key. Without a
 # key the updater still runs; it just reports to nobody.
 "$SCRIPT_DIR/../report/install.sh" || echo "Reporter not installed; updates still run."
+
+# Install update.sh so that it can keep itself current (update/vwupdate.py).
+# Without python3 3.8 it is installed as a plain file and never changes itself.
+if python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null \
+    && python3 "$SCRIPT_DIR/../update/vwupdate.py" install --steps "$SCRIPT_DIR/steps.json"; then
+    rm -f "$SCRIPT_DIR/update.sh"
+else
+    mv -f "$SCRIPT_DIR/update.sh" "$INSTALL_DIR/update.sh"  # generate.py already chmods it 0755
+fi
+rm -f "$SCRIPT_DIR/steps.json"
 
 EXISTING="$(crontab -l 2>/dev/null || true)"
 REMAINING="$(echo "$EXISTING" | grep -v '/update.sh$' || true)"

@@ -25,8 +25,12 @@ if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; t
 fi
 
 mkdir -p "$DEST"
-cp "$SCRIPT_DIR/vwreport.py" "$DEST/vwreport.py"
-chmod 755 "$DEST/vwreport.py"
+# A link here belongs to the self-updating install: copying would write through
+# it into the installed release.
+if [[ ! -L "$DEST/vwreport.py" ]]; then
+    cp "$SCRIPT_DIR/vwreport.py" "$DEST/vwreport.py"
+    chmod 755 "$DEST/vwreport.py"
+fi
 
 if python3 "$DEST/vwreport.py" status >/dev/null 2>&1; then
     echo "Reporting: this machine is already enrolled."
@@ -36,7 +40,8 @@ fi
 key="${VW_LICENCE_KEY:-}"
 if [[ -z "$key" && -t 0 ]]; then
     echo "Reporting is optional. With a licence key this machine sends the result"
-    echo "of its setup and update runs to the person who issued the key."
+    echo "of its setup and update runs to the person who issued the key, and its"
+    echo "monthly updater may install new signed versions of itself from them."
     read -rsp "Licence key (leave empty to skip): " key
     echo
 fi
