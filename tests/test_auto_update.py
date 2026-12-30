@@ -228,8 +228,9 @@ class Server:
         if self.mode == "hang":
             time.sleep(TEST_TIMEOUT + 2)
             return None
-        h.json(*hostile.get(self.mode, (200, ok)))
+        # before the answer goes, so the client cannot get ahead of the hook
         self.hooks.pop("after_checkin", lambda: None)()
+        h.json(*hostile.get(self.mode, (200, ok)))
         return None
 
     def find(self, version, target):
@@ -251,8 +252,8 @@ class Server:
         token = os.urandom(12).hex()
         self.tokens[token] = release
         url = self.link or f"{self.url}/v1/dl/{token}"
-        h.json(200, {"url": url, "expires_in": 600})
         self.hooks.pop("after_link", lambda: None)()
+        h.json(200, {"url": url, "expires_in": 600})
         return None
 
     def file(self, h, token):
@@ -850,7 +851,7 @@ class Updates(Base):
 
     def test_two_runs_at_once(self):
         self.ready()
-        self.server.delay = 0.4
+        self.server.delay = 3
         cmd = [sys.executable, str(self.share / "vwupdate.py"), "run"]
         kw = {"env": self.env, "stdout": subprocess.PIPE, "text": True}
         first = subprocess.Popen(cmd, **kw)

@@ -142,7 +142,8 @@ On a machine enrolled with a licence key, the monthly updater also keeps
 itself current: after its own steps it asks the licence server for a newer
 version of the updater and reporter, and installs it. The steps you chose are
 kept. It does not change the dotfiles, the installed packages or the schedule.
-Updates are served only by the licence server.
+Updates are served only by the licence server. The commands for publishing one
+are under "Publishing a release" in `cron/README.md`.
 
 It happens only when all of these hold, and otherwise nothing changes and the
 monthly package updates carry on:
