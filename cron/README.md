@@ -71,19 +71,51 @@ Switching release replaces the `current` link in one rename, so an
 interruption leaves either the old set or the new one. The chosen steps are
 stored in each release as `steps.json`.
 
-### Making a release (owner)
+### Where releases come from
 
-1. Once: `python3 update/release.py keygen` (or `vwsign keygen setup`), put the
-   public key in `PUBLIC_KEYS` in `update/vwupdate.py`, and keep the private
-   key off the repository and the server.
-2. Raise `VERSION` in `update/vwupdate.py`, commit and tag `v<version>`.
-3. `python3 update/release.py build --out <dir>`, then run the `gh release
-   create` command it prints. The two files must be on the latest release.
+The licence server, and nowhere else. A signed `POST /v1/checkin` confirms the
+licence and names the newest release of product `setup` above the installed
+version. A signed `GET /v1/updates/<version>/download?target=any` returns a
+link on the same server, valid for ten minutes. The server does not sign its
+answers: the connection is protected by HTTPS, the release by its signature.
+
+### Publishing a release (owner)
+
+Once:
+
+1. `vwsign keygen setup` (`vwsign` is built by `make install` in
+   `vinaysecureserver/licence-server`). It prints the public key. Keep a copy
+   of `~/.vwsign/setup/release.key` offline.
+2. Put the public key in `PUBLIC_KEYS` in `update/vwupdate.py`, as
+   `PUBLIC_KEYS: tuple = ("<public key>",)`, and commit.
+3. On <https://admin.vinaywilliams.com/licences/>, open Products, then `setup`,
+   add the same public key under release keys and save.
+
+Do 1 and 2 before installing on any machine: a copy installed without the key
+never updates itself.
+
+Each release:
+
+1. Raise `VERSION` in `update/vwupdate.py` (three numbers, such as `1.2.0`; the
+   first release must be above `1.1.0`) and commit.
+2. `python3 update/pack.py --out ~/Desktop/setup-release`
+3. `vwsign sign --product setup --version <version> --channel stable
+   --target any ~/Desktop/setup-release/setup-update-<version>.bundle`
+4. On the admin pages, open Releases, then "Upload a release file": product
+   `setup`, the same version, channel `stable`, target `any`, the signature
+   line from step 3, the bundle file. Press "Verify and publish".
+
+The channel and target must be exactly `stable` and `any`. Machines ignore
+anything else.
+
+To withdraw a release, tick Confirm and press Delete beside it on the Releases
+page. This stops further downloads. It does not undo it on machines that
+already have it, and it does not revoke the signature: to replace a bad
+release, publish a higher version.
 
 A release holds exactly `vwupdate.py`, `vwreport.py` and `update.sh.tmpl`.
 Installed copies refuse any other set, so adding a file means a manual
-`vwupdate.py install` on each machine. Do not publish a later GitHub release
-without the two files: machines would find nothing to install.
+`vwupdate.py install` on each machine.
 
 ## sudo and cron
 

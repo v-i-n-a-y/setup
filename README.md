@@ -98,7 +98,7 @@ report/                           # opt-in reporting of setup and update runs
   vwreport.py                     # the reporter (Python standard library only)
 update/                           # the monthly updater keeping itself current
   vwupdate.py                     # installs signed releases (needs a licence key)
-  release.py                      # signs a release (owner only)
+  pack.py                         # packs a release for signing (owner only)
 tests/test_auto_update.py         # python3 tests/test_auto_update.py
 ```
 
@@ -139,9 +139,10 @@ automatic updates. See `cron/README.md` for details.
 ## Automatic updates of the updater (needs a licence key)
 
 On a machine enrolled with a licence key, the monthly updater also keeps
-itself current: after its own steps it installs the newest signed release of
-this repository's updater and reporter. The steps you chose are kept. It does
-not change the dotfiles, the installed packages or the schedule.
+itself current: after its own steps it asks the licence server for a newer
+version of the updater and reporter, and installs it. The steps you chose are
+kept. It does not change the dotfiles, the installed packages or the schedule.
+Updates are served only by the licence server.
 
 It happens only when all of these hold, and otherwise nothing changes and the
 monthly package updates carry on:
@@ -150,8 +151,8 @@ monthly package updates carry on:
   is currently off everywhere);
 - the licence server, asked at that moment with a signed request, says the
   licence is active;
-- the release is signed with the matching private key, which is kept off both
-  GitHub and the server, and is newer than the installed version.
+- the version it offers is signed with the matching private key, which is kept
+  off both the server and GitHub, and is newer than the installed one.
 
 A new release runs a self-check before and after it is installed, and the
 previous one is kept and restored if it fails.
@@ -201,10 +202,12 @@ What is sent, and nothing else:
 - for automatic updates, a monthly licence check giving the installed version,
   operating system and architecture.
 
-The reporter only sends. The licence server cannot run commands on the machine
-or change what the updater does: its only say in automatic updates is whether
-the licence is active. New code arrives only as a release signed by the author
-(see above), and such a release can change what the updater does. Requests are signed with a key that is created
+The reporter only sends. With a licence key, the licence server also hands out
+new versions of the updater (see above). They are accepted only with the
+author's signature, and such a version can change what the updater does.
+Without that signature the server cannot run anything on the machine or change
+the updater: it can say whether the licence is active, and offer or withhold
+versions the author has signed. Requests are signed with a key that is created
 on the machine and never leaves it. If the server cannot be reached, the run
 is kept in `~/.local/state/vw-setup` and sent the next time.
 
