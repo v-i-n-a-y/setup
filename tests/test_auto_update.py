@@ -73,6 +73,13 @@ def rfc3339(t=None):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 
 
+REAL_KEYS = re.search(
+    r"^PUBLIC_KEYS: tuple = (\(.*\))$",
+    (ROOT / "update" / "vwupdate.py").read_text(encoding="utf-8"),
+    re.MULTILINE,
+)[1]
+
+
 class Server:
     """licenced's public listener, as server/public.go has it, and no more.
 
@@ -332,7 +339,8 @@ class Base(unittest.TestCase):
             shutil.copytree(ROOT / d, repo / d)
         self.patch(
             repo / "update" / "vwupdate.py",
-            ("PUBLIC_KEYS: tuple = ()", f"PUBLIC_KEYS: tuple = ({key!r},)" if key else
+            # the tests sign with a throwaway key, never with the owner's
+            (f"PUBLIC_KEYS: tuple = {REAL_KEYS}", f"PUBLIC_KEYS: tuple = ({key!r},)" if key else
              "PUBLIC_KEYS: tuple = ()"),
             ('"https://license.vinaywilliams.com"', repr(self.server.url)),
             ("TIMEOUT = 30", f"TIMEOUT = {TEST_TIMEOUT}"),

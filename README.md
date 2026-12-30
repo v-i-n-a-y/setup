@@ -148,8 +148,7 @@ are under "Publishing a release" in `cron/README.md`.
 It happens only when all of these hold, and otherwise nothing changes and the
 monthly package updates carry on:
 
-- a release public key is built into the installed copy (none is yet, so this
-  is currently off everywhere);
+- the installed copy holds the release public key (it does from 1.1.0);
 - the licence server, asked at that moment with a signed request, says the
   licence is active;
 - the version it offers is signed with the matching private key, which is kept

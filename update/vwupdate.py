@@ -42,7 +42,7 @@ VERSION = "1.1.0"  # of the whole installed set; a release must raise it
 
 # Base64 Ed25519 public keys that releases are signed with (vwsign keygen setup).
 # While this is empty, automatic updating is off.
-PUBLIC_KEYS: tuple = ()
+PUBLIC_KEYS: tuple = ("brtc27RWQ2zQNUgD7uiDEF0QxgM0IVwar9722/7f/do=",)
 
 LICENCE_URL = "https://license.vinaywilliams.com"
 
